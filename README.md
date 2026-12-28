@@ -1,0 +1,115 @@
+# HTTP Server From Scratch
+
+A threaded HTTP/1.1 web server written directly on TCP sockets in pure
+Python — **no web framework and no `http.server`**. The request line,
+headers, body framing, keep-alive loop, routing, and static-file serving
+are all parsed and written by hand, so the whole request/response cycle
+is visible in one readable module.
+
+## What it does
+
+- **Thread-per-connection server** — a slow or idle client blocks only
+  its own thread, never the accept loop or other clients.
+- **HTTP/1.1 keep-alive** — multiple requests over one connection, with
+  buffered reads so pipelined bytes are never lost between requests.
+- **Router with path parameters** — `GET /api/users/<user_id>`, plus
+  query-string parsing and correct `405 Method Not Allowed` responses
+  (with an `Allow` header) when a path exists under another method.
+- **JSON APIs** — request bodies framed by `Content-Length`, parsed as
+  JSON on demand, with a clean `400` for invalid JSON.
+- **Static file serving** — document root with `index.html`, MIME types,
+  strong `ETag`s (SHA-256 of the content) and `304 Not Modified`
+  conditional responses, and `HEAD` support.
+- **Path-traversal protection** — any path that resolves outside the
+  document root (including percent-encoded `../`) is refused.
+- **Defensive limits** — caps on request-line length, header block size
+  and count, and body size; malformed requests get `400`, oversized
+  ones `413`/`414`/`431`, and an idle connection times out instead of
+  holding a thread forever.
+- **Access logging** — one line per request with method, target, status,
+  and handler time.
+
+## How to run it
+
+Requires Python 3.10+. No dependencies to install.
+
+```bash
+python3 app.py                  # http://127.0.0.1:8000
+python3 app.py --port 9000      # custom port
+python3 app.py --root ./www     # custom static document root
+```
+
+Then:
+
+```bash
+curl http://127.0.0.1:8000/                  # static index page
+curl http://127.0.0.1:8000/api/health        # {"status": "ok", ...}
+curl http://127.0.0.1:8000/api/users/42      # path parameter demo
+curl "http://127.0.0.1:8000/api/search?q=python"
+curl -X POST http://127.0.0.1:8000/api/echo \
+     -H 'Content-Type: application/json' -d '{"hello": "world"}'
+```
+
+## Run the tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests talk to the server over **raw sockets** — the same bytes a
+browser sends — covering routing, path parameters, JSON echo, static
+files, ETag/304, HEAD, traversal refusal, keep-alive (two requests on
+one connection), malformed requests, and 10 concurrent clients.
+
+## How it works
+
+```
+client ──TCP──▶ accept loop ──▶ thread per connection
+                                   │
+                                   ├─ parse request line + headers + body
+                                   ├─ Router.dispatch()   (API routes)
+                                   ├─ StaticFiles.serve() (fallback)
+                                   └─ write response, loop for keep-alive
+```
+
+- `http_server.py` — the server itself: `Request`/`Response` types, the
+  request parser, `Router`, `StaticFiles`, and `HttpServer`.
+- `app.py` — a small demo application (health, users, echo, search)
+  showing how routes are registered.
+- `www/` — the static site served at `/`.
+- `tests/test_server.py` — raw-socket test suite.
+
+### Design decisions worth discussing
+
+- **Why buffered reads?** `recv()` does not respect request boundaries:
+  one call can return half a header or two whole requests. A small
+  buffer that keeps leftover bytes between requests is what makes
+  keep-alive correct.
+- **Why thread-per-connection?** It is the simplest model that keeps a
+  slow client from stalling everyone else, and it matches how this
+  server's sibling project (a socket chat server) isolates clients. The
+  trade-off is one thread per open connection, which is fine at this
+  scale and wrong at internet scale — that is what event loops
+  (asyncio, nginx) are for.
+- **Why reject chunked bodies with 501?** Bodies are framed by
+  `Content-Length` only. Rather than mis-parse a `Transfer-Encoding:
+  chunked` request, the server says so honestly. Supporting chunked
+  decoding is the natural next stage.
+- **Why hash file contents for the ETag?** A content hash changes
+  exactly when the bytes change, unlike mtime/size heuristics that can
+  collide. The cost is reading the file, which the server does anyway.
+
+## Honest limitations
+
+- No TLS/HTTPS, no HTTP/2, no chunked request bodies, no compression,
+  no range requests, no WebSockets.
+- Static files are read fully into memory; large-file streaming is out
+  of scope.
+- This is a learning/portfolio project, not a production server — for
+  real traffic use a battle-tested server or framework.
+
+## AI assistance
+
+Built with AI assistance (Muse) as part of a weekly portfolio project
+series; the design, code, and tests are documented here so every part
+can be explained and defended in an interview.

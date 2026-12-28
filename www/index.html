@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>HTTP server from scratch</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <h1>It works.</h1>
+  <p>
+    This page was served by a threaded HTTP/1.1 server written directly
+    on TCP sockets in pure Python — no web framework, no
+    <code>http.server</code>.
+  </p>
+  <ul>
+    <li><a href="/api/health">/api/health</a> — JSON health check</li>
+    <li><a href="/api/users/42">/api/users/42</a> — path parameter demo</li>
+    <li><a href="/api/search?q=python">/api/search?q=python</a> — query string demo</li>
+  </ul>
+</body>
+</html>
