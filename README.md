@@ -15,8 +15,9 @@ is visible in one readable module.
 - **Router with path parameters** — `GET /api/users/<user_id>`, plus
   query-string parsing and correct `405 Method Not Allowed` responses
   (with an `Allow` header) when a path exists under another method.
-- **JSON APIs** — request bodies framed by `Content-Length`, parsed as
-  JSON on demand, with a clean `400` for invalid JSON.
+- **JSON APIs** — request bodies framed by `Content-Length` or by
+  chunked transfer encoding, parsed as JSON on demand, with a clean
+  `400` for invalid JSON.
 - **Static file serving** — document root with `index.html`, MIME types,
   strong `ETag`s (SHA-256 of the content) and `304 Not Modified`
   conditional responses, and `HEAD` support.
@@ -48,6 +49,9 @@ curl http://127.0.0.1:8000/api/users/42      # path parameter demo
 curl "http://127.0.0.1:8000/api/search?q=python"
 curl -X POST http://127.0.0.1:8000/api/echo \
      -H 'Content-Type: application/json' -d '{"hello": "world"}'
+curl -X POST http://127.0.0.1:8000/api/echo \
+     -H 'Content-Type: application/json' -H 'Transfer-Encoding: chunked' \
+     -d '{"hello": "chunked"}'   # curl streams the body in chunks
 ```
 
 ## Run the tests
@@ -59,7 +63,9 @@ python3 -m unittest discover -s tests -v
 The tests talk to the server over **raw sockets** — the same bytes a
 browser sends — covering routing, path parameters, JSON echo, static
 files, ETag/304, HEAD, traversal refusal, keep-alive (two requests on
-one connection), malformed requests, and 10 concurrent clients.
+one connection), chunked request bodies (reassembly, extensions,
+trailers, oversized/malformed chunks), malformed requests, and 10
+concurrent clients.
 
 ## How it works
 
@@ -91,18 +97,25 @@ client ──TCP──▶ accept loop ──▶ thread per connection
   trade-off is one thread per open connection, which is fine at this
   scale and wrong at internet scale — that is what event loops
   (asyncio, nginx) are for.
-- **Why reject chunked bodies with 501?** Bodies are framed by
-  `Content-Length` only. Rather than mis-parse a `Transfer-Encoding:
-  chunked` request, the server says so honestly. Supporting chunked
-  decoding is the natural next stage.
+- **Why decode chunked bodies by hand?** Chunked framing is how a
+  client streams a body whose length it does not know up front: hex
+  size lines, the bytes, a zero chunk, optional trailers. Decoding it
+  here shows the framing explicitly — and the defensive details
+  matter: the size must be strict hex, each chunk must end in CRLF,
+  trailers must be consumed or they corrupt the next keep-alive
+  request, the total still obeys the body cap (checked before a
+  chunk is read), and `Content-Length` together with chunked is
+  rejected with `400` because two competing body lengths is the
+  ambiguity request-smuggling attacks exploit. Other transfer
+  codings (e.g. `gzip`) still get an honest `501`.
 - **Why hash file contents for the ETag?** A content hash changes
   exactly when the bytes change, unlike mtime/size heuristics that can
   collide. The cost is reading the file, which the server does anyway.
 
 ## Honest limitations
 
-- No TLS/HTTPS, no HTTP/2, no chunked request bodies, no compression,
-  no range requests, no WebSockets.
+- No TLS/HTTPS, no HTTP/2, no compression, no range
+  requests, no WebSockets.
 - Static files are read fully into memory; large-file streaming is out
   of scope.
 - This is a learning/portfolio project, not a production server — for

@@ -189,6 +189,79 @@ class TestStaticFiles(ServerTestCase):
             self.assertNotIn(b"root:", body)
 
 
+class TestChunkedBodies(ServerTestCase):
+    def chunked_echo(self, chunks: bytes, extra_headers=b""):
+        client = RawClient(self.port)
+        try:
+            return client.request(
+                b"POST /api/echo HTTP/1.1\r\nHost: test\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n"
+                b"Connection: close\r\n" + extra_headers + b"\r\n" + chunks
+            )
+        finally:
+            client.close()
+
+    def test_multi_chunk_body_is_reassembled(self):
+        # {"hello": "world"} split across three chunks; sizes are hex.
+        status, _, body = self.chunked_echo(
+            b"6\r\n{\"hell\r\n"
+            b"8\r\no\": \"wor\r\n"
+            b"4\r\nld\"}\r\n"
+            b"0\r\n\r\n"
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body), {"you_sent": {"hello": "world"}})
+
+    def test_chunk_extensions_and_trailers_are_consumed(self):
+        # Extension on a chunk, a trailer after the zero chunk, then a
+        # second request on the same connection: if the trailer were
+        # left unread it would corrupt the next request line.
+        client = RawClient(self.port)
+        try:
+            status, _, body = client.request(
+                b"POST /api/echo HTTP/1.1\r\nHost: test\r\n"
+                b"Content-Type: application/json\r\n"
+                b"Transfer-Encoding: chunked\r\n\r\n"
+                b"12;foo=bar\r\n{\"hello\": \"world\"}\r\n"
+                b"0\r\nX-Checksum: abc123\r\n\r\n"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                json.loads(body), {"you_sent": {"hello": "world"}}
+            )
+            status, _, body = client.request(
+                b"GET /api/users/7 HTTP/1.1\r\nHost: test\r\n"
+                b"Connection: close\r\n\r\n"
+            )
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body)["id"], "7")
+        finally:
+            client.close()
+
+    def test_oversized_chunk_is_413_without_sending_it(self):
+        # 0xA00001 = 10 MiB + 1, over the body cap; the server must
+        # refuse from the declaration alone, before any body bytes.
+        status, _, _ = self.chunked_echo(b"a00001\r\n")
+        self.assertEqual(status, 413)
+
+    def test_malformed_chunk_size_is_400(self):
+        for bad in (b"zz\r\n", b"0x10\r\n", b"-1\r\n", b"\r\n"):
+            status, _, _ = self.chunked_echo(bad)
+            self.assertEqual(status, 400, bad)
+
+    def test_chunk_without_trailing_crlf_is_400(self):
+        status, _, _ = self.chunked_echo(b"2\r\n{}XX0\r\n\r\n")
+        self.assertEqual(status, 400)
+
+    def test_content_length_with_chunked_is_400(self):
+        # Two competing body framings is the classic smuggling shape.
+        status, _, _ = self.chunked_echo(
+            b"0\r\n\r\n", extra_headers=b"Content-Length: 2\r\n"
+        )
+        self.assertEqual(status, 400)
+
+
 class TestProtocol(ServerTestCase):
     def test_keep_alive_serves_two_requests_on_one_connection(self):
         client = RawClient(self.port)
@@ -215,12 +288,12 @@ class TestProtocol(ServerTestCase):
             client.close()
         self.assertEqual(status, 400)
 
-    def test_chunked_body_is_501_not_misparsed(self):
+    def test_unsupported_transfer_encoding_is_501_not_misparsed(self):
         client = RawClient(self.port)
         try:
             status, _, _ = client.request(
                 b"POST /api/echo HTTP/1.1\r\nHost: test\r\n"
-                b"Transfer-Encoding: chunked\r\n\r\n0\r\n\r\n"
+                b"Transfer-Encoding: gzip\r\n\r\n"
             )
         finally:
             client.close()

@@ -12,9 +12,12 @@ Design notes
 * HTTP/1.1 keep-alive: a connection serves requests in a loop until the
   client sends ``Connection: close``, the client goes away, or the idle
   timeout fires.
-* Bodies are framed by ``Content-Length`` only. Requests that use
-  ``Transfer-Encoding: chunked`` are rejected with 501 rather than being
-  mis-parsed; that is a deliberate, documented limitation.
+* Bodies are framed by ``Content-Length`` or by chunked transfer
+  encoding (``Transfer-Encoding: chunked``). Other transfer codings
+  (e.g. ``gzip``) are rejected with 501 rather than being mis-parsed,
+  and a request carrying both ``Content-Length`` and chunked framing
+  is rejected with 400: two competing body lengths is exactly the
+  ambiguity request-smuggling attacks exploit.
 * Hard limits on the request line, header block, and body size keep a
   single connection from making the server buffer unbounded data.
 * Static files are resolved inside the document root and any path that
@@ -40,6 +43,9 @@ MAX_REQUEST_LINE = 8 * 1024
 MAX_HEADER_BYTES = 64 * 1024
 MAX_HEADERS = 100
 MAX_BODY_BYTES = 10 * 1024 * 1024
+MAX_CHUNK_LINE = 8 * 1024  # chunk-size line, including any extensions
+MAX_TRAILER_BYTES = 64 * 1024
+MAX_TRAILERS = 100
 
 REASONS = {
     200: "OK",
@@ -204,17 +210,31 @@ class _BufferedReader:
         self._conn = conn
         self._buffer = b""
 
-    def read_until(self, delimiter: bytes, limit: int) -> bytes:
+    def read_until(
+        self,
+        delimiter: bytes,
+        limit: int,
+        *,
+        too_large: HttpError | None = None,
+    ) -> bytes:
         while delimiter not in self._buffer:
             if len(self._buffer) > limit:
-                raise HttpError(431, "Request header block too large")
+                raise too_large or HttpError(
+                    431, "Request header block too large"
+                )
             chunk = self._conn.recv(65536)
             if not chunk:
                 raise ConnectionError("client closed the connection")
             self._buffer += chunk
         index = self._buffer.index(delimiter) + len(delimiter)
+        if index > limit:
+            raise too_large or HttpError(431, "Request header block too large")
         data, self._buffer = self._buffer[:index], self._buffer[index:]
         return data
+
+    def read_line(self, limit: int, *, too_large: HttpError) -> bytes:
+        """Read one CRLF-terminated line, returned without the CRLF."""
+        return self.read_until(b"\r\n", limit, too_large=too_large)[:-2]
 
     def read_exactly(self, count: int) -> bytes:
         while len(self._buffer) < count:
@@ -224,6 +244,55 @@ class _BufferedReader:
             self._buffer += chunk
         data, self._buffer = self._buffer[:count], self._buffer[count:]
         return data
+
+
+def _read_chunked_body(reader: _BufferedReader) -> bytes:
+    """Decode a ``Transfer-Encoding: chunked`` request body.
+
+    Wire format (RFC 9112 section 7.1): repeated blocks of
+    ``<hex-size>[;extensions] CRLF <size bytes> CRLF``, ended by a
+    zero-size chunk followed by optional trailer header lines and a
+    final empty line. Trailers are validated and consumed — consuming
+    them is what keeps the next keep-alive request aligned — but not
+    exposed to handlers. The decoded body obeys the same
+    ``MAX_BODY_BYTES`` cap as a ``Content-Length`` body, checked
+    *before* each chunk is read so an oversized declaration is
+    refused without buffering it.
+    """
+    body = bytearray()
+    while True:
+        line = reader.read_line(
+            MAX_CHUNK_LINE,
+            too_large=HttpError(400, "Chunk-size line too long"),
+        )
+        size_text = line.split(b";", 1)[0].strip()  # extensions ignored
+        # Strict hex only: int(..., 16) alone would also accept
+        # "0x10", "+10", and "1_0", none of which are legal here.
+        if not re.fullmatch(rb"[0-9A-Fa-f]+", size_text):
+            raise HttpError(400, "Invalid chunk size")
+        size = int(size_text, 16)
+        if size == 0:
+            break
+        if len(body) + size > MAX_BODY_BYTES:
+            raise HttpError(413, "Request body too large")
+        body += reader.read_exactly(size)
+        if reader.read_exactly(2) != b"\r\n":
+            raise HttpError(400, "Chunk not followed by CRLF")
+    # Trailer section: header lines until an empty line.
+    trailer_bytes = 0
+    for _ in range(MAX_TRAILERS + 1):
+        line = reader.read_line(
+            MAX_TRAILER_BYTES,
+            too_large=HttpError(431, "Trailer section too large"),
+        )
+        trailer_bytes += len(line) + 2
+        if trailer_bytes > MAX_TRAILER_BYTES:
+            raise HttpError(431, "Trailer section too large")
+        if not line:
+            return bytes(body)
+        if line[0:1] in (b" ", b"\t") or b":" not in line:
+            raise HttpError(400, "Malformed trailer line")
+    raise HttpError(431, "Too many trailers")
 
 
 def parse_request(reader: _BufferedReader, client_address: tuple) -> Request:
@@ -263,11 +332,26 @@ def parse_request(reader: _BufferedReader, client_address: tuple) -> Request:
         # Repeated headers are combined per RFC 9110 section 5.2.
         headers[name] = f"{headers[name]}, {value}" if name in headers else value
 
-    if "transfer-encoding" in headers:
-        raise HttpError(501, "Chunked transfer encoding is not supported")
-
     body = b""
-    if "content-length" in headers:
+    if "transfer-encoding" in headers:
+        codings = [
+            coding.strip().lower()
+            for coding in headers["transfer-encoding"].split(",")
+        ]
+        if codings != ["chunked"]:
+            raise HttpError(
+                501,
+                "Only chunked transfer encoding is supported",
+            )
+        if "content-length" in headers:
+            # Two competing framings: reject rather than guess which
+            # one a downstream parser would honour (smuggling risk).
+            raise HttpError(
+                400,
+                "Content-Length with chunked transfer encoding",
+            )
+        body = _read_chunked_body(reader)
+    elif "content-length" in headers:
         raw_length = headers["content-length"]
         if not raw_length.isdigit():
             raise HttpError(400, "Invalid Content-Length")
