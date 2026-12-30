@@ -51,6 +51,7 @@ REASONS = {
     200: "OK",
     201: "Created",
     204: "No Content",
+    206: "Partial Content",
     304: "Not Modified",
     400: "Bad Request",
     403: "Forbidden",
@@ -59,6 +60,7 @@ REASONS = {
     408: "Request Timeout",
     411: "Length Required",
     413: "Content Too Large",
+    416: "Range Not Satisfiable",
     414: "URI Too Long",
     431: "Request Header Fields Too Large",
     500: "Internal Server Error",
@@ -117,6 +119,10 @@ class Response:
             body=html.encode("utf-8"),
             content_type="text/html; charset=utf-8",
         )
+
+    def with_headers(self, extra: dict[str, str]) -> "Response":
+        self.headers.update(extra)
+        return self
 
     @classmethod
     def json(cls, data, status: int = 200) -> "Response":
@@ -375,12 +381,59 @@ def parse_request(reader: _BufferedReader, client_address: tuple) -> Request:
     )
 
 
+def _parse_byte_range(
+    header: str, length: int
+) -> tuple[int, int] | None | str:
+    """Parse a single ``Range: bytes=...`` header (RFC 9110 §14.2).
+
+    Returns an inclusive ``(start, end)`` pair for a satisfiable range,
+    ``"unsatisfiable"`` for a well-formed range that lies entirely past
+    the end of the representation (the caller answers 416), or ``None``
+    when the header should be ignored and the full body served — which
+    is what the RFC prescribes for an invalid range, an unknown unit,
+    and (as a simplification here) a multi-range request, whose
+    ``multipart/byteranges`` response this server does not generate.
+
+    The three single-range forms are ``bytes=start-end`` (end is
+    clamped to the last byte), ``bytes=start-`` (to the end), and
+    ``bytes=-suffix`` (the last ``suffix`` bytes — how a client that
+    only wants a file's tail, e.g. a log, asks for it).
+    """
+    unit, _, spec = header.partition("=")
+    if unit.strip().lower() != "bytes" or "," in spec:
+        return None
+    match = re.fullmatch(r"\s*(\d*)\s*-\s*(\d*)\s*", spec)
+    if match is None:
+        return None
+    first, last = match.groups()
+    if not first and not last:
+        return None
+    if length == 0:
+        return "unsatisfiable"
+    if not first:  # suffix range: the last N bytes
+        suffix = int(last)
+        if suffix == 0:
+            return None  # a zero-length suffix is invalid, not empty
+        return (max(0, length - suffix), length - 1)
+    start = int(first)
+    if last and int(last) < start:
+        return None  # end before start: invalid, ignore the header
+    if start >= length:
+        return "unsatisfiable"
+    end = min(int(last), length - 1) if last else length - 1
+    return (start, end)
+
+
 class StaticFiles:
     """Serve files from a document root, safely.
 
     Directory requests serve ``index.html`` when present. Responses carry
     a strong ETag (SHA-256 of the content), so a repeat request with
     ``If-None-Match`` gets a bodyless 304 instead of the file again.
+    Single byte-range requests (``Range: bytes=...``) get a 206 with
+    just the requested slice — the mechanism resumable downloads and
+    media seeking are built on — or a 416 when the range starts past
+    the end of the file.
     """
 
     def __init__(self, root: str | Path) -> None:
@@ -412,11 +465,40 @@ class StaticFiles:
         )
         if content_type.startswith("text/"):
             content_type += "; charset=utf-8"
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "public, max-age=60",
+            "Accept-Ranges": "bytes",
+        }
+        range_header = request.header("range")
+        # If-Range guards a resumed download: the client sends the ETag
+        # of the copy it already has part of, and the range is honoured
+        # only if the file is still that same version — otherwise the
+        # client needs the whole new file, not a slice of it spliced
+        # onto bytes from the old one.
+        if_range = request.header("if-range")
+        if range_header and (if_range is None or if_range == etag):
+            parsed = _parse_byte_range(range_header, len(data))
+            if parsed == "unsatisfiable":
+                return Response.json(
+                    {"error": "range not satisfiable", "status": 416},
+                    status=416,
+                ).with_headers(
+                    {"Content-Range": f"bytes */{len(data)}", **headers}
+                )
+            if parsed is not None:
+                start, end = parsed
+                return Response(
+                    status=206,
+                    body=data[start : end + 1],
+                    content_type=content_type,
+                    headers={
+                        **headers,
+                        "Content-Range": f"bytes {start}-{end}/{len(data)}",
+                    },
+                )
         return Response(
-            status=200,
-            body=data,
-            content_type=content_type,
-            headers={"ETag": etag, "Cache-Control": "public, max-age=60"},
+            status=200, body=data, content_type=content_type, headers=headers
         )
 
 

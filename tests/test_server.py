@@ -182,6 +182,69 @@ class TestStaticFiles(ServerTestCase):
         finally:
             client.close()
 
+    def test_byte_range_returns_206_slice(self):
+        # hello.txt is "hello static" (12 bytes); ranges are inclusive.
+        status, headers, body = self.get(
+            "/hello.txt", extra_headers="Range: bytes=0-4\r\n"
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(body, b"hello")
+        self.assertEqual(headers["content-range"], "bytes 0-4/12")
+        self.assertEqual(headers["content-length"], "5")
+        self.assertEqual(headers["accept-ranges"], "bytes")
+
+    def test_open_ended_and_suffix_ranges(self):
+        status, headers, body = self.get(
+            "/hello.txt", extra_headers="Range: bytes=6-\r\n"
+        )
+        self.assertEqual((status, body), (206, b"static"))
+        self.assertEqual(headers["content-range"], "bytes 6-11/12")
+        # Suffix form: the last N bytes.
+        status, headers, body = self.get(
+            "/hello.txt", extra_headers="Range: bytes=-6\r\n"
+        )
+        self.assertEqual((status, body), (206, b"static"))
+        self.assertEqual(headers["content-range"], "bytes 6-11/12")
+
+    def test_range_end_is_clamped_to_file(self):
+        status, headers, body = self.get(
+            "/hello.txt", extra_headers="Range: bytes=6-9999\r\n"
+        )
+        self.assertEqual((status, body), (206, b"static"))
+        self.assertEqual(headers["content-range"], "bytes 6-11/12")
+
+    def test_unsatisfiable_range_is_416(self):
+        status, headers, _ = self.get(
+            "/hello.txt", extra_headers="Range: bytes=12-\r\n"
+        )
+        self.assertEqual(status, 416)
+        self.assertEqual(headers["content-range"], "bytes */12")
+
+    def test_invalid_range_is_ignored_and_full_body_served(self):
+        # RFC 9110: an invalid Range header is ignored, not an error.
+        # Multi-range is likewise ignored here (no multipart support).
+        for bad in ("bytes=5-2", "bytes=-0", "items=0-4", "bytes=0-1,4-5"):
+            status, _, body = self.get(
+                "/hello.txt", extra_headers=f"Range: {bad}\r\n"
+            )
+            self.assertEqual((status, body), (200, b"hello static"), bad)
+
+    def test_if_range_mismatch_serves_full_body(self):
+        # A resumed download must not splice a slice of a changed file
+        # onto bytes from the old version.
+        _, headers, _ = self.get("/hello.txt")
+        etag = headers["etag"]
+        status, _, body = self.get(
+            "/hello.txt",
+            extra_headers=f"Range: bytes=0-4\r\nIf-Range: {etag}\r\n",
+        )
+        self.assertEqual((status, body), (206, b"hello"))
+        status, _, body = self.get(
+            "/hello.txt",
+            extra_headers='Range: bytes=0-4\r\nIf-Range: "stale"\r\n',
+        )
+        self.assertEqual((status, body), (200, b"hello static"))
+
     def test_path_traversal_is_refused(self):
         for path in ("/../test_server.py", "/%2e%2e/%2e%2e/etc/passwd"):
             status, _, body = self.get(path)

@@ -20,7 +20,10 @@ is visible in one readable module.
   `400` for invalid JSON.
 - **Static file serving** — document root with `index.html`, MIME types,
   strong `ETag`s (SHA-256 of the content) and `304 Not Modified`
-  conditional responses, and `HEAD` support.
+  conditional responses, `HEAD` support, and single byte-range
+  requests (`Range: bytes=...` → `206 Partial Content`, `416` when the
+  range starts past the end of the file, `If-Range` honoured so a
+  resumed download never splices two versions of a file together).
 - **Path-traversal protection** — any path that resolves outside the
   document root (including percent-encoded `../`) is refused.
 - **Defensive limits** — caps on request-line length, header block size
@@ -52,6 +55,7 @@ curl -X POST http://127.0.0.1:8000/api/echo \
 curl -X POST http://127.0.0.1:8000/api/echo \
      -H 'Content-Type: application/json' -H 'Transfer-Encoding: chunked' \
      -d '{"hello": "chunked"}'   # curl streams the body in chunks
+curl -H 'Range: bytes=0-99' http://127.0.0.1:8000/style.css  # 206 slice
 ```
 
 ## Run the tests
@@ -62,7 +66,9 @@ python3 -m unittest discover -s tests -v
 
 The tests talk to the server over **raw sockets** — the same bytes a
 browser sends — covering routing, path parameters, JSON echo, static
-files, ETag/304, HEAD, traversal refusal, keep-alive (two requests on
+files, ETag/304, byte ranges (206/416, suffix and open-ended forms,
+invalid ranges ignored, `If-Range`), HEAD, traversal refusal,
+keep-alive (two requests on
 one connection), chunked request bodies (reassembly, extensions,
 trailers, oversized/malformed chunks), malformed requests, and 10
 concurrent clients.
@@ -108,14 +114,27 @@ client ──TCP──▶ accept loop ──▶ thread per connection
   rejected with `400` because two competing body lengths is the
   ambiguity request-smuggling attacks exploit. Other transfer
   codings (e.g. `gzip`) still get an honest `501`.
+- **How do byte ranges work?** A client that already has part of a
+  file (a resumed download, a media player seeking) sends
+  `Range: bytes=start-end`, `bytes=start-`, or `bytes=-suffix` (the
+  last N bytes) and gets `206` with exactly that slice plus a
+  `Content-Range` header saying where it sits in the whole file. The
+  end is clamped to the file, a range starting past the end gets
+  `416` with `Content-Range: bytes */length`, and an invalid range is
+  ignored with a normal `200` — all per RFC 9110. `If-Range` carries
+  the ETag of the client's partial copy: if the file has changed
+  since, the range is dropped and the whole new file is sent, so two
+  versions are never spliced together. Multi-range requests
+  (`multipart/byteranges`) are the one simplification: they are
+  ignored and answered with the full body, which the RFC allows.
 - **Why hash file contents for the ETag?** A content hash changes
   exactly when the bytes change, unlike mtime/size heuristics that can
   collide. The cost is reading the file, which the server does anyway.
 
 ## Honest limitations
 
-- No TLS/HTTPS, no HTTP/2, no compression, no range
-  requests, no WebSockets.
+- No TLS/HTTPS, no HTTP/2, no compression, no multi-range
+  (`multipart/byteranges`) responses, no WebSockets.
 - Static files are read fully into memory; large-file streaming is out
   of scope.
 - This is a learning/portfolio project, not a production server — for
