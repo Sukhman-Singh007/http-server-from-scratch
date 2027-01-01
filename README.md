@@ -19,8 +19,9 @@ is visible in one readable module.
   chunked transfer encoding, parsed as JSON on demand, with a clean
   `400` for invalid JSON.
 - **Static file serving** — document root with `index.html`, MIME types,
-  strong `ETag`s (SHA-256 of the content) and `304 Not Modified`
-  conditional responses, `HEAD` support, and single byte-range
+  strong `ETag`s (SHA-256 of the content) and `Last-Modified` dates
+  with `304 Not Modified` conditional responses (`If-None-Match` and
+  `If-Modified-Since`), `HEAD` support, and single byte-range
   requests (`Range: bytes=...` → `206 Partial Content`, `416` when the
   range starts past the end of the file, `If-Range` honoured so a
   resumed download never splices two versions of a file together).
@@ -66,8 +67,10 @@ python3 -m unittest discover -s tests -v
 
 The tests talk to the server over **raw sockets** — the same bytes a
 browser sends — covering routing, path parameters, JSON echo, static
-files, ETag/304, byte ranges (206/416, suffix and open-ended forms,
-invalid ranges ignored, `If-Range`), HEAD, traversal refusal,
+files, ETag/304, `If-Modified-Since` (304, past/invalid dates,
+`If-None-Match` precedence), byte ranges (206/416, suffix and
+open-ended forms, invalid ranges ignored, `If-Range` in both ETag
+and date forms), HEAD, traversal refusal,
 keep-alive (two requests on
 one connection), chunked request bodies (reassembly, extensions,
 trailers, oversized/malformed chunks), malformed requests, and 10
@@ -130,6 +133,15 @@ client ──TCP──▶ accept loop ──▶ thread per connection
 - **Why hash file contents for the ETag?** A content hash changes
   exactly when the bytes change, unlike mtime/size heuristics that can
   collide. The cost is reading the file, which the server does anyway.
+- **How do the two conditional headers interact?** `If-None-Match`
+  (ETag) is the stronger validator, so when a client sends it,
+  `If-Modified-Since` is ignored entirely — that precedence is in
+  RFC 9110, and getting it backwards serves stale copies. The date
+  form compares at one-second resolution (HTTP dates carry no
+  fractions), so the file's mtime is truncated to whole seconds
+  before comparing; an invalid date is ignored rather than erroring.
+  `If-Range` also accepts the date form, but there the match must be
+  exact, not "no newer than".
 
 ## Honest limitations
 

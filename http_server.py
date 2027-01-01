@@ -35,6 +35,8 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
 from typing import Callable
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -424,16 +426,36 @@ def _parse_byte_range(
     return (start, end)
 
 
+def _parse_http_date(value: str) -> datetime | None:
+    """Parse an HTTP-date, or None if it is not a valid one.
+
+    Conditional headers with an invalid date are ignored (RFC 9110
+    section 13.1.3), never treated as an error. A date with no zone
+    information (the ``-0000`` form) is read as UTC, as HTTP dates are
+    always GMT.
+    """
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if parsed is None:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 class StaticFiles:
     """Serve files from a document root, safely.
 
     Directory requests serve ``index.html`` when present. Responses carry
-    a strong ETag (SHA-256 of the content), so a repeat request with
-    ``If-None-Match`` gets a bodyless 304 instead of the file again.
-    Single byte-range requests (``Range: bytes=...``) get a 206 with
-    just the requested slice — the mechanism resumable downloads and
-    media seeking are built on — or a 416 when the range starts past
-    the end of the file.
+    a strong ETag (SHA-256 of the content) and a ``Last-Modified`` date,
+    so a repeat request gets a bodyless 304 instead of the file again —
+    via ``If-None-Match`` (exact, content-based) or ``If-Modified-Since``
+    (the older, date-based form). Single byte-range requests
+    (``Range: bytes=...``) get a 206 with just the requested slice — the
+    mechanism resumable downloads and media seeking are built on — or a
+    416 when the range starts past the end of the file.
     """
 
     def __init__(self, root: str | Path) -> None:
@@ -458,26 +480,50 @@ class StaticFiles:
             return None
         data = path.read_bytes()
         etag = f'"{hashlib.sha256(data).hexdigest()}"'
+        # HTTP dates have one-second resolution, so the modification
+        # time is truncated to whole seconds before it is advertised
+        # or compared — otherwise a file written at 12:00:00.9 would
+        # never match the "12:00:00" a client sends back, and every
+        # conditional request would miss by a fraction of a second.
+        modified = datetime.fromtimestamp(
+            int(path.stat().st_mtime), tz=timezone.utc
+        )
+        last_modified = formatdate(modified.timestamp(), usegmt=True)
+        validators = {"ETag": etag, "Last-Modified": last_modified}
         if request.header("if-none-match") == etag:
-            return Response(status=304, headers={"ETag": etag})
+            return Response(status=304, headers=validators)
+        if request.header("if-none-match") is None:
+            # If-Modified-Since is only evaluated when If-None-Match is
+            # absent (RFC 9110 section 13.2.2 precedence): the ETag is
+            # the stronger validator, so a client that sent one has its
+            # answer from that alone. An invalid date is ignored.
+            since = _parse_http_date(
+                request.header("if-modified-since") or ""
+            )
+            if since is not None and modified <= since:
+                return Response(status=304, headers=validators)
         content_type = (
             mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         )
         if content_type.startswith("text/"):
             content_type += "; charset=utf-8"
         headers = {
-            "ETag": etag,
+            **validators,
             "Cache-Control": "public, max-age=60",
             "Accept-Ranges": "bytes",
         }
         range_header = request.header("range")
         # If-Range guards a resumed download: the client sends the ETag
-        # of the copy it already has part of, and the range is honoured
-        # only if the file is still that same version — otherwise the
-        # client needs the whole new file, not a slice of it spliced
-        # onto bytes from the old one.
+        # (or Last-Modified date) of the copy it already has part of,
+        # and the range is honoured only if the file is still that same
+        # version — otherwise the client needs the whole new file, not
+        # a slice of it spliced onto bytes from the old one. The date
+        # form must match exactly, unlike If-Modified-Since's <=.
         if_range = request.header("if-range")
-        if range_header and (if_range is None or if_range == etag):
+        if_range_matches = if_range is None or if_range == etag or (
+            _parse_http_date(if_range) == modified
+        )
+        if range_header and if_range_matches:
             parsed = _parse_byte_range(range_header, len(data))
             if parsed == "unsatisfiable":
                 return Response.json(

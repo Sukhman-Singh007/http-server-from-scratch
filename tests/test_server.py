@@ -163,6 +163,51 @@ class TestStaticFiles(ServerTestCase):
         self.assertEqual(status, 304)
         self.assertEqual(body, b"")
 
+    def test_if_modified_since_then_304(self):
+        status, headers, body = self.get("/hello.txt")
+        self.assertEqual(status, 200)
+        last_modified = headers["last-modified"]
+        # Sending the advertised date back means "unchanged since
+        # then": a bodyless 304 carrying both validators.
+        status, headers, body = self.get(
+            "/hello.txt",
+            extra_headers=f"If-Modified-Since: {last_modified}\r\n",
+        )
+        self.assertEqual(status, 304)
+        self.assertEqual(body, b"")
+        self.assertEqual(headers["last-modified"], last_modified)
+        self.assertIn("etag", headers)
+
+    def test_if_modified_since_in_the_past_serves_full_body(self):
+        status, _, body = self.get(
+            "/hello.txt",
+            extra_headers=(
+                "If-Modified-Since: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+            ),
+        )
+        self.assertEqual((status, body), (200, b"hello static"))
+
+    def test_invalid_if_modified_since_is_ignored(self):
+        # RFC 9110: an invalid date is ignored, not an error.
+        status, _, body = self.get(
+            "/hello.txt",
+            extra_headers="If-Modified-Since: not-a-date\r\n",
+        )
+        self.assertEqual((status, body), (200, b"hello static"))
+
+    def test_if_none_match_takes_precedence_over_if_modified_since(self):
+        # A non-matching ETag means the client's copy is stale, so the
+        # file is served even though the date alone would give a 304.
+        _, headers, _ = self.get("/hello.txt")
+        status, _, body = self.get(
+            "/hello.txt",
+            extra_headers=(
+                'If-None-Match: "stale"\r\n'
+                f"If-Modified-Since: {headers['last-modified']}\r\n"
+            ),
+        )
+        self.assertEqual((status, body), (200, b"hello static"))
+
     def test_head_has_headers_but_no_body(self):
         client = RawClient(self.port)
         try:
@@ -242,6 +287,24 @@ class TestStaticFiles(ServerTestCase):
         status, _, body = self.get(
             "/hello.txt",
             extra_headers='Range: bytes=0-4\r\nIf-Range: "stale"\r\n',
+        )
+        self.assertEqual((status, body), (200, b"hello static"))
+        # The date form of If-Range: exact Last-Modified match honours
+        # the range; any other date drops it.
+        status, _, body = self.get(
+            "/hello.txt",
+            extra_headers=(
+                "Range: bytes=0-4\r\n"
+                f"If-Range: {headers['last-modified']}\r\n"
+            ),
+        )
+        self.assertEqual((status, body), (206, b"hello"))
+        status, _, body = self.get(
+            "/hello.txt",
+            extra_headers=(
+                "Range: bytes=0-4\r\n"
+                "If-Range: Thu, 01 Jan 1970 00:00:00 GMT\r\n"
+            ),
         )
         self.assertEqual((status, body), (200, b"hello static"))
 
